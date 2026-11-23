@@ -1,0 +1,160 @@
+# environment.yaml — Declarative repo setup for fryagbye/tinderboxwithquarto
+#
+# Tinderbox + Quarto project: Quarto renders .qmd -> book/manuscript/revealjs;
+# Python chunks via Jupyter (.venv, uv-locked); R chunks via knitr (renv-locked).
+# Mirrors .github/workflows/verify.yml (ubuntu-latest).
+#
+# Verified 2026-11-22 in a clean DRS sandbox (macOS) and locally:
+#   SMOKE_CI=1 bash scripts/smoke_test.sh  ->  PASS=12 FAIL=0
+#   quarto preview output                  ->  HTTP 200 on :4848
+#
+# NOTE: snapshot builds run on Ubuntu 22.04 x86_64 (/home/ubuntu/repos/<repo>);
+# interactive sandbox sessions may run macOS — commands branch where the
+# two differ (apt/deb vs Homebrew casks).
+
+initialize:
+  - run: |
+      set -e
+      SUDO="$(command -v sudo || true)"
+      export DEBIAN_FRONTEND=noninteractive
+
+      # Resolve repo dir (build env: /home/ubuntu/repos/<repo>; sandbox: ~/repos/<repo>)
+      if [ -f renv.lock ]; then :;
+      elif [ -d "$HOME/repos/tinderboxwithquarto" ]; then cd "$HOME/repos/tinderboxwithquarto";
+      elif [ -d "$HOME/tinderboxwithquarto" ]; then cd "$HOME/tinderboxwithquarto"; fi
+      REPO="$(pwd)"
+
+      # git >=2.35.2 は別ユーザー所有のリポジトリへの操作を拒否する
+      # ("fatal: detected dubious ownership" -> exit 128)。
+      # ビルド時のクローン処理とセッションの bootstrap/エージェントは
+      # 異なるユーザーで動き得るため、これがないとセッション開始時の
+      # git fetch/pull/checkout が失敗し、Devin が古いコードのまま
+      # 開発してしまう。
+      # --global はカレントユーザーをカバーし、--system（ベストエフォート）は
+      # スナップショット内の全ユーザーをカバーする。
+      # `sudo -n` は passwordless sudo のない macOS インタラクティブ
+      # サンドボックスでもハングしない。
+      git config --global --add safe.directory "$REPO"
+      $SUDO -n git config --system --add safe.directory '*' 2>/dev/null || true
+
+      if [ "$(uname -s)" = "Linux" ]; then
+        # ---------------- Ubuntu (build host) ----------------
+        . /etc/os-release   # -> $UBUNTU_CODENAME (jammy on the build host)
+        $SUDO apt-get update
+        $SUDO apt-get install -y curl ca-certificates unzip dirmngr
+
+        # System libs for any renv packages that fall back to source builds.
+        $SUDO apt-get install -y --no-install-recommends \
+          libcurl4-openssl-dev libssl-dev libxml2-dev \
+          libfontconfig1-dev libfreetype6-dev libharfbuzz-dev libfribidi-dev \
+          libpng-dev libtiff5-dev libjpeg-dev libcairo2-dev || true
+
+        # The P3M V8 binary links the distro's libnode.so (libnode.so.109 on
+        # noble / libnode.so.72 on jammy).
+        $SUDO apt-get install -y libnode109 || $SUDO apt-get install -y libnode72 \
+          || $SUDO apt-get install -y libnode-dev || true
+
+        # R: lockfile targets 4.6.x -> CRAN's repo (stock r-base is too old)
+        if [ "$(dpkg --print-architecture)" = "amd64" ]; then
+          curl -fsSL https://cloud.r-project.org/bin/linux/ubuntu/marutter_pubkey.asc \
+            | $SUDO tee /etc/apt/trusted.gpg.d/cran-r.asc >/dev/null
+          echo "deb https://cloud.r-project.org/bin/linux/ubuntu ${UBUNTU_CODENAME}-cran40/" \
+            | $SUDO tee /etc/apt/sources.list.d/cran-r.list
+          $SUDO apt-get update
+        fi
+        $SUDO apt-get install -y r-base-core r-base-dev
+
+        # Quarto: pinned .deb (GitHub API is rate-limited on shared CI IPs).
+        # Extract without sudo as fallback.
+        if ! command -v quarto >/dev/null 2>&1; then
+          QVER=1.11.9
+          DEB="quarto-${QVER}-linux-$(dpkg --print-architecture).deb"
+          curl -fLO "https://github.com/quarto-dev/quarto-cli/releases/download/v${QVER}/${DEB}"
+          $SUDO dpkg -i "$DEB" 2>/dev/null \
+            || { dpkg -x "$DEB" "$HOME/quarto-dist"; \
+                 mkdir -p "$HOME/.local/bin"; \
+                 ln -sf "$HOME/quarto-dist/opt/quarto/bin/quarto" "$HOME/.local/bin/quarto"; }
+        fi
+
+        # uv: official installer (no sudo)
+        command -v uv >/dev/null 2>&1 || { curl -LsSf https://astral.sh/uv/install.sh | sh; }
+        export PATH="$HOME/.local/bin:$PATH"
+
+        # Fast renv restore: P3M serves Ubuntu binaries (avoids ~150 source builds)
+        RENV_REPO="https://packagemanager.posit.co/cran/__linux__/${UBUNTU_CODENAME}/latest"
+      else
+        # ---------------- macOS (interactive sandbox / local dev) ----------------
+        export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+        brew install uv
+        brew install --cask r          # /usr/local/bin/Rscript
+        brew install --cask quarto     # /usr/local/bin/quarto
+        brew install --cask xquartz    # /opt/X11 libs required by R cairo/X11
+                                       # graphics devices (knitr chunks fail
+                                       # without them on headless macOS)
+        RENV_REPO="https://cloud.r-project.org"
+      fi
+
+      # Headless Chrome for mermaid/graphviz diagrams (name changed upstream)
+      quarto install chrome-headless-shell || quarto install chromium || true
+
+      # --- Project deps -------------------------------------------------------
+      uv sync --locked
+      rm -rf renv/library/*/00LOCK-* 2>/dev/null || true
+      RENV_CONFIG_REPOS_OVERRIDE="$RENV_REPO" Rscript -e 'renv::restore(prompt = FALSE)'
+
+      # --- Session environment ------------------------------------------------
+      # Sub-project renders (output/, myproject/, ...) spawn Rscript from their
+      # own directory so the root .Rprofile is never read; give every R session
+      # an absolute path to activate.R (same trick as verify.yml's ~/.Rprofile).
+      echo "source(\"${REPO}/renv/activate.R\")" > "$HOME/.Rprofile"
+
+      # knitr's python engine (reticulate) and quarto must both use the venv.
+      cat > "$HOME/.twq_env" <<EOF
+      export RETICULATE_PYTHON="${REPO}/.venv/bin/python"
+      export QUARTO_PYTHON="${REPO}/.venv/bin/python"
+      export RENV_PROJECT="${REPO}"
+      export LANG=en_US.UTF-8
+      EOF
+      for f in .zprofile .bash_profile .bashrc; do
+        touch "$HOME/$f"
+        grep -q 'twq_env' "$HOME/$f" || echo 'source ~/.twq_env' >> "$HOME/$f"
+      done
+
+maintenance:
+  - run: |
+      # Cheap no-op when the lockfile is unchanged; keeps .venv current.
+      export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+      cd "$(dirname "$(find "$HOME/repos" "$HOME" -maxdepth 2 -name uv.lock 2>/dev/null | head -1)")" 2>/dev/null || true
+      uv sync --locked
+
+knowledge:
+  - name: lint
+    contents: |
+      # .tbx prototype-integrity check (proto= assignments vs baseline TSV)
+      scripts/check_proto_baseline.sh Demo_TBX_for_Quarto.tbx \
+        scripts/baselines/Demo_TBX_for_Quarto.proto.tsv
+      # After INTENTIONAL prototype changes regenerate the baseline:
+      #   scripts/gen_proto_baseline.sh Demo_TBX_for_Quarto.tbx \
+      #     > scripts/baselines/Demo_TBX_for_Quarto.proto.tsv
+  - name: test
+    contents: |
+      # Full regression smoke test — same as verify.yml CI mode.
+      # Env vars are in ~/.twq_env (sourced by login shells); export them
+      # explicitly when invoking from a bare shell:
+      export RETICULATE_PYTHON="$PWD/.venv/bin/python"
+      export QUARTO_PYTHON="$PWD/.venv/bin/python"
+      export RENV_PROJECT="$PWD"
+      SMOKE_CI=1 bash scripts/smoke_test.sh
+      # Expected: PASS=12 FAIL=0 (uv, renv, quarto, 2x .tbx proto check,
+      # book html, manuscript html/typst/docx/jats, revealjs, xref scan).
+      # Omit SMOKE_CI for local mode (adds lualatex PDF render).
+  - name: startup
+    contents: |
+      # There is no long-running app — the deliverable is the exported Quarto
+      # book. Serve it with:
+      quarto preview output --port 4848 --no-browser
+      #   -> http://localhost:4848  ("Tinderbox file for Quarto")
+      # Render all projects:   quarto render output
+      #                        quarto render myproject
+      # The .tbx source files are edited in the macOS-only Tinderbox app
+      # (not part of this environment).
